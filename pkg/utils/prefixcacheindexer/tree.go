@@ -146,6 +146,8 @@ func (n *TreeNode) GetCachedPods() map[int]bool {
 }
 
 func (n *TreeNode) GetParent() *TreeNode {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	return n.parent
 }
 
@@ -157,7 +159,11 @@ func (n *TreeNode) GetValue() []int {
 	return n.value
 }
 
+// NumTokens returns the number of tokens the node holds now. A later insertion
+// can split the node and lower it.
 func (n *TreeNode) NumTokens() int {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	return len(n.value)
 }
 
@@ -581,7 +587,21 @@ func (c *LPRadixCache) matchPrefixHelperReadOnly(node *TreeNode, tokens []int) (
 func (c *LPRadixCache) AddPrefix(tokens []int, model string, podName string) (*TreeNode, []int, []int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.addPrefixLocked(tokens, model, podName)
+}
 
+// AddPrefixNumTokens inserts tokens like AddPrefix and returns the node with the
+// number of tokens it held right after the insertion. Calling NumTokens on the
+// node later can return less, because another insertion may have split it.
+func (c *LPRadixCache) AddPrefixNumTokens(tokens []int, model string, podName string) (*TreeNode, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	node, _, _ := c.addPrefixLocked(tokens, model, podName)
+	return node, node.NumTokens()
+}
+
+// addPrefixLocked implements AddPrefix. The caller holds c.mu.
+func (c *LPRadixCache) addPrefixLocked(tokens []int, model string, podName string) (*TreeNode, []int, []int) {
 	// Do insertion first
 	node, matchedTokens, unmatchedTokens := c.insertHelper(c.rootNode, tokens, tokens)
 	if node != nil && podName != "" {
@@ -757,7 +777,10 @@ func (c *LPRadixCache) evictNode(node *TreeNode) {
 	delete(c.allNodes, node.id)
 	klog.InfoS("Evict node(%d)", "nodeID", node.id)
 
-	// Clean up the node's references
+	// Clean up the node's references. Routing goroutines can still hold the node
+	// and read it under node.mu.
+	node.mu.Lock()
+	defer node.mu.Unlock()
 	node.parent = nil
 	node.children = nil
 	node.modelToPods = nil
@@ -787,26 +810,20 @@ func (c *LPRadixCache) splitNode(key []int, child *TreeNode, splitLen int) *Tree
 	// Update parent's reference to point to new node
 	child.parent.children[key[0]] = newNode
 
-	// Update child node
 	remainingKey := make([]int, len(child.key)-splitLen)
 	copy(remainingKey, child.key[splitLen:])
-	child.key = remainingKey
-
 	remainingValue := make([]int, len(child.value)-splitLen)
 	copy(remainingValue, child.value[splitLen:])
-	child.value = remainingValue
 
-	// Update relationships
-	child.parent = newNode
 	newNode.children = make(map[int]*TreeNode)
-	if len(child.key) > 0 {
-		newNode.children[child.key[0]] = child
+	if len(remainingKey) > 0 {
+		newNode.children[remainingKey[0]] = child
 	}
 
-	// Copy metadata. The background pod sync (updatePodSet) changes these
-	// fields on child under child.mu without holding c.mu, so read them
-	// under child.mu.
-	child.mu.RLock()
+	// Routing and the background pod sync (updatePodSet) use child under
+	// child.mu without holding c.mu, so read its metadata and update it under
+	// child.mu.
+	child.mu.Lock()
 	newNode.load = child.load
 	copy(newNode.refCounter, child.refCounter)
 
@@ -828,7 +845,13 @@ func (c *LPRadixCache) splitNode(key []int, child *TreeNode, splitLen int) *Tree
 			newNode.modelToPods[model][podName] = lastAccess
 		}
 	}
-	child.mu.RUnlock()
+
+	child.key = remainingKey
+	child.value = remainingValue
+	// GetParent can return newNode as soon as this is set, so newNode must be
+	// complete by now.
+	child.parent = newNode
+	child.mu.Unlock()
 	c.allNodes[newNode.id] = newNode
 	return newNode
 }

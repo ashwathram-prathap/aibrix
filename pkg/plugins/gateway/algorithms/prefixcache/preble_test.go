@@ -403,7 +403,7 @@ func TestSlidingWindowHistogramDropsExpiredAndEvictedNodes(t *testing.T) {
 		router := newTestRouter(1, nil)
 		node, _, _ := router.cache.AddPrefix([]int{1, 2, 3}, "test-model", prebleTestPodKey("pod-1"))
 		now := time.Now()
-		router.histogram.update(now, node, node, prebleTestPodKey("pod-1"), 16)
+		router.histogram.update(now, node, node.NumTokens(), prebleTestPodKey("pod-1"), 16)
 		return router.histogram, node, now
 	}
 
@@ -791,4 +791,61 @@ func TestPrebleEvictionLoopStartsLazily(t *testing.T) {
 		assert.Equal(t, int32(1), r.loopStarts.Load(), "router %d starts exactly one eviction loop", i)
 	}
 	assert.Zero(t, unused.(*prefixCachePrebleRouter).loopStarts.Load(), "the unused router stays idle")
+}
+
+// TestPrebleConcurrentSplit routes pairs of prompts that share a prefix, so one
+// request splits the node the other has just inserted, while the scoring path
+// walks the same nodes. Run it with -race.
+func TestPrebleConcurrentSplit(t *testing.T) {
+	r := newTestRouter(1, nil)
+	pod := newPod("pod-a", "192.0.2.1", true, nil)
+	pods := newMockPodList([]*v1.Pod{pod}, nil)
+
+	for i := 0; i < 50; i++ {
+		done := make(chan error, 3)
+		for _, suffix := range []string{"A", "B"} {
+			prompt := fmt.Sprintf("%d %s %s", i, prebleSharedPrompt, suffix)
+			ctx := createTestRoutingContext("m", prompt, fmt.Sprintf("%d-%s", i, suffix))
+			go func() { done <- r.PostRouteUpdate(ctx, pods, pod) }()
+		}
+		prompt := fmt.Sprintf("%d %s A", i, prebleSharedPrompt)
+		ctx := createTestRoutingContext("m", prompt, fmt.Sprintf("%d-score", i))
+		go func() {
+			_, _, err := r.ScoreAll(ctx, pods)
+			r.histogram.getCurrentAllocationCostPerPod("V100")
+			done <- err
+		}()
+		for j := 0; j < cap(done); j++ {
+			require.NoError(t, <-done)
+		}
+	}
+}
+
+// TestPrebleExpiryAfterSplitRemovesRecordedHits checks that an expired request
+// takes out the hit tokens it added, even if its node was split in between.
+func TestPrebleExpiryAfterSplitRemovesRecordedHits(t *testing.T) {
+	r := newTestRouter(1, nil)
+	pod := newPod("pod-a", "192.0.2.1", true, nil)
+	pods := newMockPodList([]*v1.Pod{pod}, nil)
+	route := func(prompt string) {
+		t.Helper()
+		require.NoError(t, r.PostRouteUpdate(createTestRoutingContext("m", prompt, prompt), pods, pod))
+	}
+	h := r.histogram
+
+	route(prebleSharedPrompt + " A") // a miss: the tree is empty
+	node := h.timestamps[0].node
+	require.Zero(t, h.hitTokens[node])
+	route(prebleSharedPrompt + " B") // splits the node of the first request
+	route(prebleSharedPrompt + " A") // hits the shared prefix
+	require.Same(t, node, h.timestamps[2].node)
+	hits := h.hitTokens[node]
+	require.Positive(t, hits)
+
+	h.timestamps[0].timestamp = time.Now().Add(-2 * h.windowDuration)
+	h.removeOldEntries(time.Now())
+
+	assert.Equal(t, 1, h.nodeToCount[node])
+	assert.Equal(t, node.ContextLength(), h.promptTokens[node])
+	assert.Equal(t, hits, h.hitTokens[node], "the first request recorded no hits, so its expiry must remove none")
 }

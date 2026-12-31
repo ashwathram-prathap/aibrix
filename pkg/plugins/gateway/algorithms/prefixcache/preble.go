@@ -70,7 +70,11 @@ type SlidingWindowHistogram struct {
 type histogramEntry struct {
 	timestamp time.Time
 	node      *prefixcacheindexer.TreeNode
-	leafNode  *prefixcacheindexer.TreeNode
+	// promptTokens and hitTokens are what the request added to the aggregates.
+	// Removing the entry subtracts the same values, because the node's own token
+	// count changes when a later insertion splits it.
+	promptTokens int
+	hitTokens    int
 }
 
 type prefixCachePrebleRouter struct {
@@ -328,13 +332,13 @@ func (h *SlidingWindowHistogram) removeOldEntries(currentTime time.Time) {
 // Callers hold h.mu.
 func (h *SlidingWindowHistogram) removeEntryLocked(entry histogramEntry) {
 	node := entry.node
-	if node == nil || entry.leafNode == nil {
+	if node == nil {
 		return
 	}
-	h.histogram[node] -= entry.leafNode.ContextLength()
+	h.histogram[node] -= entry.promptTokens
 	h.nodeToCount[node]--
-	h.hitTokens[node] -= entry.leafNode.ContextLength() - entry.leafNode.NumTokens()
-	h.promptTokens[node] -= entry.leafNode.ContextLength()
+	h.hitTokens[node] -= entry.hitTokens
+	h.promptTokens[node] -= entry.promptTokens
 	if h.histogram[node] <= 0 {
 		delete(h.histogram, node)
 		delete(h.nodeToCount, node)
@@ -639,10 +643,10 @@ func (p *prefixCachePrebleRouter) PostRouteUpdate(ctx *types.RoutingContext, rea
 	}
 
 	targetPodKey := utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
-	node, _, _ := p.cache.AddPrefix(tokens, ctx.Model, targetPodKey)
+	node, numTokens := p.cache.AddPrefixNumTokens(tokens, ctx.Model, targetPodKey)
 
 	decodeLen := ctx.RoutingOverrides().Preble.DecodingLength
-	p.histogram.update(time.Now(), node, node, targetPodKey, decodeLen)
+	p.histogram.update(time.Now(), node, numTokens, targetPodKey, decodeLen)
 	return nil
 }
 
@@ -744,21 +748,25 @@ func (h *SlidingWindowHistogram) getPodLoad(pod *v1.Pod) int {
 }
 
 // update records a request routed to the pod with podKey (namespace/name).
-func (h *SlidingWindowHistogram) update(timestamp time.Time, node, leafNode *prefixcacheindexer.TreeNode, podKey string, decodingLength int) {
+// numTokens is the node's token count when the request was inserted.
+func (h *SlidingWindowHistogram) update(timestamp time.Time, node *prefixcacheindexer.TreeNode, numTokens int, podKey string, decodingLength int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	promptTokens := node.ContextLength()
+	hitTokens := promptTokens - numTokens
 	h.timestamps = append(h.timestamps, histogramEntry{
-		timestamp: timestamp,
-		node:      node,
-		leafNode:  leafNode,
+		timestamp:    timestamp,
+		node:         node,
+		promptTokens: promptTokens,
+		hitTokens:    hitTokens,
 	})
 
-	h.histogram[node] += leafNode.ContextLength()
+	h.histogram[node] += promptTokens
 	h.nodeToCount[node]++
 	h.decodingSize[node] = decodingLength
-	h.hitTokens[node] += leafNode.ContextLength() - leafNode.NumTokens()
-	h.promptTokens[node] += leafNode.ContextLength()
+	h.hitTokens[node] += hitTokens
+	h.promptTokens[node] += promptTokens
 
 	// // Update costs
 	// oldCost := h.perNodePrefillCost[node]
